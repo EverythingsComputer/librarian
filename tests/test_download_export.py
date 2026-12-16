@@ -268,13 +268,21 @@ class _FileUrlToolTests(unittest.TestCase):
             self.assertIn("text-only", r["error"])
         finally:
             CURRENT.reset(t1); ORIGIN.reset(t2)
-        # profile + files grant + folder allows -> URL
+        # profile + files grant + folder allows -> pre-authorized ticket URL
         t1 = CURRENT.set(Profile(name="f", token_hash="", roots=["A"], files=True))
         t2 = ORIGIN.set("http://box:8770")
         try:
             r = json.loads(self.srv.file_url(1))
-            self.assertEqual(r["url"], "http://box:8770/file/1")
+            self.assertTrue(r["url"].startswith("http://box:8770/file/1?t="))
             self.assertEqual(r["name"], "a.txt")
+            # the ticket resolves to exactly this doc, issued for this profile
+            from urllib.parse import parse_qs, urlsplit
+            from librarian.access import TICKETS
+            q = parse_qs(urlsplit(r["url"]).query)
+            ent = TICKETS.get(q["t"][0])
+            self.assertIsNotNone(ent)
+            self.assertEqual(ent[0], 1)
+            self.assertEqual(ent[1], "f")
         finally:
             CURRENT.reset(t1); ORIGIN.reset(t2)
         # invisible doc -> generic refusal, URL never leaks

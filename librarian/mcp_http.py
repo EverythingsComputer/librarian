@@ -81,23 +81,56 @@ async def _serve_file(scope, receive, send, resolver, data_dir) -> None:
         return
     doc_id = int(m.group(1))
 
-    from .access import download_block
+    from .access import TICKETS, download_block
     from .config import Config
-    tok = _extract_token(scope)
+    import time as _time
+    from urllib.parse import parse_qs
+    qs = parse_qs(scope.get("query_string", b"").decode(errors="ignore"))
     cfg = Config.load(data_dir)
     prof = None
-    if tok:
-        if resolver.is_admin(tok):
-            prof = None                      # admin
+
+    tk = (qs.get("t") or [""])[0]
+    if tk:
+        # v0.5.0: pre-authorized link issued by file_url — the random token
+        # IS the credential, so no MCP token is needed. The subject stored
+        # with it decides whose download policy applies, re-checked HERE at
+        # click time (a folder switch flipped or a profile revoked after
+        # issuance bites immediately).
+        ent = TICKETS.get(tk)
+        if ent is None:
+            await _send_json(send, 401, {"error": "unauthorized"})
+            return
+        if ent[2] < int(_time.time()):
+            await _send_json(send, 410, {"error": "download link expired - "
+                                                  "ask the assistant for a new one"})
+            return
+        if ent[0] != doc_id:
+            # ticket issued for a different document: refuse, no oracle
+            await _send_json(send, 401, {"error": "unauthorized"})
+            return
+        if ent[1] == "admin":
+            prof = None
         else:
-            prof = resolver.profile_for_token(tok)
+            prof = next((p for p in resolver.profile_list()
+                         if p.name == ent[1]), None)
             if prof is None:
-                # unknown/revoked/disabled credential: same 401 as the MCP gate
+                # profile revoked/disabled/renamed since issuance
                 await _send_json(send, 401, {"error": "unauthorized"})
                 return
-    elif resolver.master_token or resolver.profile_list():
-        await _send_json(send, 401, {"error": "unauthorized"})
-        return
+    else:
+        tok = _extract_token(scope)
+        if tok:
+            if resolver.is_admin(tok):
+                prof = None                      # admin
+            else:
+                prof = resolver.profile_for_token(tok)
+                if prof is None:
+                    # unknown/revoked/disabled credential: same 401 as the MCP gate
+                    await _send_json(send, 401, {"error": "unauthorized"})
+                    return
+        elif resolver.master_token or resolver.profile_list():
+            await _send_json(send, 401, {"error": "unauthorized"})
+            return
 
     from .db import connect
     try:
@@ -176,7 +209,7 @@ def serve(cfg_dir: Path | None, host: str = "127.0.0.1", port: int = 8770,
         os.environ["LIBRARIAN_DATA"] = str(Path(cfg_dir).expanduser())
 
     import uvicorn
-    from .access import Resolver
+    from .access import FILE_TICKET_TTL, Resolver
     from .config import Config
     from .mcp_server import mcp
 
@@ -215,7 +248,8 @@ def serve(cfg_dir: Path | None, host: str = "127.0.0.1", port: int = 8770,
     scheme = "http"  # terminate TLS with a reverse proxy (caddy/nginx) if needed
     print(f"librarian MCP (streamable-http) on {scheme}://{host}:{port}/mcp" + auth_note)
     print(f"  document files: {scheme}://{host}:{port}/file/<doc_id> (same token; "
-          "subject to per-folder + per-profile download switches)")
+          f"subject to per-folder + per-profile download switches; file_url "
+          f"links are pre-authorized and expire after {FILE_TICKET_TTL // 60} min)")
     print("  example: mcp-client url = http://"
           + ("127.0.0.1" if host == "0.0.0.0" else host) + f":{port}/mcp")
     uvicorn.run(app, host=host, port=port, log_level="info")

@@ -203,7 +203,16 @@ results carry a ⤓ file link for you.
 An agent uses this natively: `file_url(doc_id)` returns a download URL
 (or a clear refusal explaining which switch blocked it), and
 `GET /file/<doc_id>` on the same MCP port with the same token streams the
-original bytes. No extra server, nothing to set up. From a terminal:
+original bytes. No extra server, nothing to set up.
+
+The URL `file_url` returns is pre-authorized: it carries a random 256-bit
+token and opens directly in a browser — nothing to paste — then dies about
+15 minutes after it was issued, or when the server restarts. The download
+switches are re-checked at that moment, so switching a folder off or
+revoking a profile also kills links that are already out. The plain
+`/file/<doc_id>` + token route keeps working for agents that prefer it.
+
+From a terminal:
 
 ```bash
 librarian profile files friend-1            # grant raw-file downloads

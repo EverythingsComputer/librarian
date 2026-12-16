@@ -33,9 +33,10 @@ Workflow for thorough answers:
 3. read_doc(doc_id) to read whole documents (page-range with 'label_contains') and
    doc_card(doc_id) for a doc's summary/outline before committing to a full read.
 4. related(doc_id) to hop to neighboring documents; find_term for exact-phrase census.
-5. need the actual file (not just text)? file_url(doc_id) gives a download URL on
-   this same server for the original bytes — your same token authorizes it, unless
-   the admin restricted downloads for that folder or your profile.
+5. need the actual file (not just text)? file_url(doc_id) gives a PRE-AUTHORIZED
+   download URL for the original bytes — it opens directly in a browser and dies
+   in ~15 minutes (re-issue after that); GET /file/<doc_id> with your token also
+   works. Either way the admin's download policy applies (folder + profile).
 Cite documents by title + doc_id + page/slide label.
 Note: the user can switch individual library folders off (disable); switched-off
 folders are automatically excluded from every result — if the user mentions a
@@ -223,11 +224,14 @@ def related(doc_id: int, k: int = 8) -> str:
 @mcp.tool()
 def file_url(doc_id: int) -> str:
     """URL that serves this document's ORIGINAL file, byte for byte, from this
-    same server (GET it with the SAME access token you use for MCP, as
-    ?token=*** or Authorization header). Subject to the admin's download
-    policy: some folders and some profiles are restricted — an error here is
-    policy, not a bug, and never retry-loop. On stdio transport no URL exists
-    (local-only); then the note gives the on-disk path for the machine owner."""
+    same server. The URL is pre-authorized: open it directly (browser or plain
+    GET, no token) and it works for ~15 minutes, then it must be re-issued; a
+    server restart also kills outstanding links. Agents may instead GET
+    /file/<doc_id> with their MCP access token (?token=*** or Authorization
+    header). Subject to the admin's download policy: some folders and some
+    profiles are restricted — an error here is policy, not a bug, and never
+    retry-loop. On stdio transport no URL exists (local-only); then the note
+    gives the on-disk path for the machine owner."""
     deny = _doc_guard(doc_id)
     if deny:
         return deny
@@ -248,11 +252,17 @@ def file_url(doc_id: int) -> str:
         return _j({"url": None, "path_on_server": str(path),
                    "note": "stdio transport has no HTTP URL; this is the file's "
                            "path on the machine running the server"})
-    return _j({"url": f"{origin}/file/{doc_id}",
+    import time as _t
+    from .access import TICKETS, ticket_subject
+    tok, exp = TICKETS.issue(doc_id, ticket_subject())
+    return _j({"url": f"{origin}/file/{doc_id}?t={tok}",
                "name": os.path.basename(path),
                "bytes": size,
-               "how": "GET it with your MCP access token (?token=*** or "
-                      "Authorization: Bearer)"})
+               "expires_in": exp - int(_t.time()),
+               "how": "pre-authorized link: opens directly (browser or plain "
+                      "GET), no token needed; dead at expiry or server restart "
+                      "- re-issue after that. Agents: GET /file/<doc_id> with "
+                      "your MCP token also works"})
 
 
 @mcp.tool()

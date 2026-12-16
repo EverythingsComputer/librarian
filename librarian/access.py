@@ -235,3 +235,72 @@ class _Denied:
 
 
 _DENIED = _Denied()
+
+
+# ---------------------------------------------------------------- file tickets
+# v0.5.0: file_url hands out short-lived, randomly-tokenized download links,
+# so the LINK ITSELF is the credential: a browser click needs no MCP token,
+# and a guessed doc id or a leaked-but-dead link buys nothing. The random
+# part is a 256-bit capability (secrets.token_urlsafe) — nothing about the
+# URL is enumerable or forgeable without the server's in-memory store.
+# Tickets live in process memory only: every link dies with the server
+# (restart = kill switch) or at expiry, and the v0.4.0 download hierarchy is
+# re-checked at CLICK time, not issue time — flipping a folder switch,
+# revoking or renaming a profile bites links that are already out.
+
+FILE_TICKET_TTL = 900          # seconds a link stays valid after issuance
+_TICKET_BYTES = 32             # 256-bit random capability per link
+
+
+class _TicketStore:
+    def __init__(self, ttl: int = FILE_TICKET_TTL):
+        self.ttl = ttl
+        self._lock = threading.Lock()
+        self._d: dict[str, tuple[int, str, int]] = {}   # token -> (doc_id, subject, exp)
+        self._swept = 0.0
+
+    def issue(self, doc_id: int, subject: str) -> tuple[str, int]:
+        import secrets
+        import time as _t
+        tok = secrets.token_urlsafe(_TICKET_BYTES)
+        exp = int(_t.time()) + self.ttl
+        with self._lock:
+            self._sweep(_t.monotonic())
+            self._d[tok] = (doc_id, subject, exp)
+        return tok, exp
+
+    def get(self, tok: str) -> tuple[int, str, int] | None:
+        """(doc_id, subject, exp) or None. Expired entries are still returned
+        (the caller distinguishes 410 from 401); sweeping drops them later."""
+        if not tok:
+            return None
+        with self._lock:
+            return self._d.get(tok)
+
+    def revoke(self, tok: str) -> None:
+        with self._lock:
+            self._d.pop(tok, None)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._d)
+
+    def _sweep(self, mono: float) -> None:
+        import time as _t
+        if mono - self._swept < 60:
+            return
+        self._swept = mono
+        now = int(_t.time())
+        for k in [k for k, v in self._d.items() if v[2] < now]:
+            del self._d[k]
+
+
+TICKETS = _TicketStore()
+
+
+def ticket_subject() -> str:
+    """Who a link is issued FOR: 'admin', or the active profile's name. The
+    subject is resolved again at click time, so revocations and flag changes
+    apply to links that are already out."""
+    prof = CURRENT.get()
+    return "admin" if prof is None else prof.name

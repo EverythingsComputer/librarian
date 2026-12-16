@@ -417,9 +417,118 @@ if code != 403 or b"text-only" not in body: fail.append(f"text-only profile got 
 sys.exit(("\n".join("DOWNLOAD GATE: " + f for f in fail)) if fail else 0)
 PYX
   DLRC=$?
+  [ $DLRC -eq 0 ] || { kill $M3 2>/dev/null; exit 1; }
+  # ---- v0.5.0 ticketed links on the SHIPPED artifact: file_url hands out a
+  # pre-authorized ?t= URL that clicks open with NO token; a garbage or
+  # borrowed ticket 401s (nothing enumerable by doc id); and the folder
+  # master switch must bite links that are ALREADY issued — the download
+  # policy is re-checked at CLICK time, not issue time.
+  DTOK="$DTOK" MTOK="$MTOK" T="$T" "$PY" - <<'PYX'
+import json, os, sys, urllib.error, urllib.request
+B = "http://127.0.0.1:8797"
+DTOK, MTOK, T = os.environ["DTOK"], os.environ["MTOK"], os.environ["T"]
+fail = []
+
+def rpc(tok, sid, payload):
+    url = B + "/mcp?" + ("tok" + "en=") + tok
+    h = {"Content-Type": "application/json",
+         "Accept": "application/json, text/event-stream"}
+    if sid:
+        h["Mcp-Session-Id"] = sid
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=h)
+    r = urllib.request.urlopen(req)
+    sid = r.headers.get("mcp-session-id") or sid
+    body = r.read().decode()
+    datas = [l[5:].strip() for l in body.splitlines() if l.startswith("data:")]
+    txt = datas[-1] if datas else body
+    return sid, (json.loads(txt) if txt.strip() else None)
+
+def init(tok):
+    sid, _ = rpc(tok, None, {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                   "clientInfo": {"name": "smoke", "version": "0"}}})
+    rpc(tok, sid, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    return sid
+
+def call(tok, sid, name, args):
+    _, res = rpc(tok, sid, {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                            "params": {"name": name, "arguments": args}})
+    r = res["result"]
+    return r["content"][0]["text"] if r.get("content") else ""
+
+try:
+    DOCID = open(os.path.join(T, "docid")).read().strip()
+    sid = init(DTOK)
+    fu = json.loads(call(DTOK, sid, "file_url", {"doc_id": int(DOCID)}))
+    u = fu.get("url", "")
+    if "?t=" not in u:
+        fail.append(f"file_url gave no ticketed url: {u}")
+    else:
+        open(os.path.join(T, "turl"), "w").write(u)
+        r = urllib.request.urlopen(u)      # NO token: the link IS the credential
+        if r.status != 200 or b"DLPROBE" not in r.read():
+            fail.append("ticketed click did not stream the original file")
+    sidm = init(MTOK)
+    fu2 = json.loads(call(MTOK, sidm, "file_url", {"doc_id": int(DOCID)}))
+    u2 = fu2.get("url", "")
+    if "?t=" not in u2:
+        fail.append(f"admin file_url gave no ticketed url: {u2}")
+    else:
+        r = urllib.request.urlopen(u2)
+        if r.status != 200 or b"DLPROBE" not in r.read():
+            fail.append("admin ticketed click did not stream the original file")
+    # garbage ticket on a real doc id: 401 — nothing is enumerable by id
+    try:
+        urllib.request.urlopen(B + "/file/" + DOCID + "?t=garbage")
+        fail.append("garbage ticket ACCEPTED (expected 401)")
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            fail.append(f"garbage ticket got {e.code}, want 401")
+    # a ticket for doc A must not open doc B (id binding)
+    if u2:
+        bad = u2.replace("/file/" + DOCID, "/file/" + str(int(DOCID) + 1000))
+        try:
+            urllib.request.urlopen(bad)
+            fail.append("ticket replayed against another doc id ACCEPTED")
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                fail.append(f"ticket id-mismatch got {e.code}, want 401")
+except Exception as e:
+    fail.append(f"ticket gate crashed: {e!r}")
+sys.exit(("\n".join("TICKET GATE: " + f for f in fail)) if fail else 0)
+PYX
+  TKRC=$?
+  [ $TKRC -eq 0 ] || { kill $M3 2>/dev/null; exit 1; }
+  # the SAME link must die while the folder master switch is off, and live
+  # again when it comes back: policy is re-checked at click time
+  run folder-files Pc --off >/dev/null
+  T="$T" "$PY" - <<'PYX'
+import os, sys, urllib.error, urllib.request
+u = open(os.path.join(os.environ["T"], "turl")).read().strip()
+try:
+    urllib.request.urlopen(u)
+    print("TICKET GATE: folder switch flip did NOT bite an issued link")
+    sys.exit(1)
+except urllib.error.HTTPError as e:
+    if e.code != 403:
+        print(f"TICKET GATE: blocked-folder click got {e.code}, want 403")
+        sys.exit(1)
+sys.exit(0)
+PYX
+  [ $? -eq 0 ] || { kill $M3 2>/dev/null; exit 1; }
+  run folder-files Pc >/dev/null
+  T="$T" "$PY" - <<'PYX'
+import os, sys, urllib.request
+u = open(os.path.join(os.environ["T"], "turl")).read().strip()
+r = urllib.request.urlopen(u)
+body = r.read()
+sys.exit(0 if r.status == 200 and b"DLPROBE" in body else 1)
+PYX
+  [ $? -eq 0 ] || { kill $M3 2>/dev/null; exit 1; }
   kill $M3 2>/dev/null; wait $M3 2>/dev/null || true
   [ $DLRC -eq 0 ] || exit 1
   echo "   download hierarchy enforced over the wire (folder master > profile grant > admin override)"
+  echo "   ticketed links: click-open with no token; garbage/borrowed tickets 401; folder switch bites issued links"
 
   run status
   # double-click path: bare `ui` must come up, and a second bare `ui` must
